@@ -1,15 +1,19 @@
 import streamlit as st
 import os
 import re
+import gc
 import time
 import csv
 import io
+import warnings
 import zipfile
 import tempfile
 from datetime import datetime
 import fitz  # PyMuPDF
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 from playwright.sync_api import sync_playwright
+
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 st.set_page_config(
     page_title="Scholastic IWB QA Studio",
@@ -18,12 +22,11 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# Modern Crisp Light SaaS CSS (Stripe / Notion / Linear Light Style)
+# Modern Crisp Light SaaS CSS
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap');
 
-    /* Clean Light Canvas */
     .stApp {
         background-color: #f8fafc !important;
         color: #0f172a !important;
@@ -36,7 +39,6 @@ st.markdown("""
         max-width: 1200px !important;
     }
 
-    /* Top SaaS Navigation Header */
     .saas-header {
         background: #ffffff;
         border: 1px solid #e2e8f0;
@@ -97,7 +99,6 @@ st.markdown("""
         border-radius: 50%;
     }
 
-    /* Modern Pill Tabs */
     .stTabs [data-baseweb="tab-list"] {
         background-color: #eef2f6;
         padding: 5px;
@@ -123,7 +124,6 @@ st.markdown("""
         display: none !important;
     }
 
-    /* Upload Section Cards */
     .upload-header {
         font-size: 14px;
         font-weight: 700;
@@ -144,7 +144,6 @@ st.markdown("""
         background-color: #f8faff !important;
     }
 
-    /* Attached File Card */
     .file-pill-card {
         background: #ffffff;
         border: 1px solid #e2e8f0;
@@ -200,7 +199,6 @@ st.markdown("""
         border-radius: 999px;
     }
 
-    /* KPI Summary Cards */
     .kpi-wrapper {
         display: grid;
         grid-template-columns: repeat(4, 1fr);
@@ -228,7 +226,6 @@ st.markdown("""
         font-family: 'JetBrains Mono', monospace;
     }
 
-    /* Clean Step Checklist Card */
     .checklist-card {
         background: #ffffff;
         border: 1px solid #e2e8f0;
@@ -279,7 +276,6 @@ st.markdown("""
         font-weight: 600;
     }
 
-    /* Primary Button */
     div.stButton > button[kind="primary"] {
         background-color: #2563eb !important;
         color: #ffffff !important;
@@ -374,14 +370,26 @@ def generate_csv_report(issues):
 
 def safe_trigger_click(locator_el):
     try:
-        locator_el.click(force=True, timeout=2000)
+        locator_el.dispatch_event("click", timeout=1500)
         return True, None
     except Exception:
         try:
-            locator_el.dispatch_event("click", timeout=2000)
+            locator_el.click(force=True, timeout=1500)
             return True, None
         except Exception as e2:
             return False, str(e2).splitlines()[0]
+
+def reset_page_answers(page):
+    """Lightweight DOM reset without full page reload to prevent Cloud RAM spikes."""
+    page.evaluate("""() => {
+        document.querySelectorAll('[qNum]').forEach(el => {
+            if (el.hasAttribute('aria-expanded')) el.setAttribute('aria-expanded', 'false');
+        });
+        document.querySelectorAll('[ansBlock]').forEach(el => {
+            el.classList.add('student-hide');
+            if (el.hasAttribute('aria-pressed')) el.setAttribute('aria-pressed', 'false');
+        });
+    }""")
 
 # Segmented Pill Tabs
 tab_run, tab_report, tab_settings = st.tabs([
@@ -485,251 +493,263 @@ with tab_run:
                     "Description": description
                 })
 
-            with tempfile.TemporaryDirectory() as tmpdir:
-                pdf_path = None
-                if pdf_file:
-                    pdf_path = os.path.join(tmpdir, "input.pdf")
-                    with open(pdf_path, "wb") as f:
-                        f.write(pdf_file.read())
+            try:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    pdf_path = None
+                    if pdf_file:
+                        pdf_path = os.path.join(tmpdir, "input.pdf")
+                        with open(pdf_path, "wb") as f:
+                            f.write(pdf_file.getbuffer())
 
-                out_path = os.path.join(tmpdir, output_file.name)
-                with open(out_path, "wb") as f:
-                    f.write(output_file.read())
+                    out_path = os.path.join(tmpdir, output_file.name)
+                    with open(out_path, "wb") as f:
+                        f.write(output_file.getbuffer())
 
-                extract_dir = os.path.join(tmpdir, "extracted")
-                with zipfile.ZipFile(out_path, 'r') as z:
-                    z.extractall(extract_dir)
+                    extract_dir = os.path.join(tmpdir, "extracted")
+                    with zipfile.ZipFile(out_path, 'r') as z:
+                        z.extractall(extract_dir)
 
-                # Step 0: Pagination
-                update_progress(0, 0.12, "Extracting archive and verifying pagination...")
-                xhtml_files, toc_files = [], []
-                for root, dirs, files in os.walk(extract_dir):
-                    for file in files:
-                        full_path = os.path.join(root, file)
-                        if file.endswith('.xhtml') and 'toc' not in file.lower() and 'nav' not in file.lower():
-                            xhtml_files.append(full_path)
-                        if 'toc' in file.lower() or file.endswith('.ncx') or 'nav' in file.lower():
-                            toc_files.append(full_path)
+                    # Step 0: Pagination
+                    update_progress(0, 0.12, "Extracting archive and verifying pagination...")
+                    xhtml_files, toc_files = [], []
+                    for root, dirs, files in os.walk(extract_dir):
+                        for file in files:
+                            full_path = os.path.join(root, file)
+                            if file.endswith('.xhtml') and 'toc' not in file.lower() and 'nav' not in file.lower():
+                                xhtml_files.append(full_path)
+                            if 'toc' in file.lower() or file.endswith('.ncx') or 'nav' in file.lower():
+                                toc_files.append(full_path)
 
-                xhtml_files.sort()
-                logs["static"].append(f"ℹ️ **Total Output XHTML Pages:** `{len(xhtml_files)}`")
+                    xhtml_files.sort()
+                    logs["static"].append(f"ℹ️ **Total Output XHTML Pages:** `{len(xhtml_files)}`")
 
-                if pdf_path and st.session_state.check_options["pagination"]:
-                    pdf_doc = fitz.open(pdf_path)
-                    pdf_pages = len(pdf_doc)
-                    logs["static"].append(f"ℹ️ **Input PDF Pages:** `{pdf_pages}`")
-                    if pdf_pages != len(xhtml_files):
-                        msg = f"Page count mismatch: Input PDF has {pdf_pages} pages, Output has {len(xhtml_files)} XHTML files."
-                        logs["static"].append(f"❌ **[PAGINATION ERROR]** {msg}")
-                        log_issue("Pagination", "ERROR", "Package Root", "Page Count", msg)
-                        logs["error"] += 1
-                    else:
-                        logs["static"].append("✅ **[PASS]** Pagination count matches Input PDF.")
-                        logs["pass"] += 1
+                    if pdf_path and st.session_state.check_options["pagination"]:
+                        with fitz.open(pdf_path) as pdf_doc:
+                            pdf_pages = len(pdf_doc)
+                        logs["static"].append(f"ℹ️ **Input PDF Pages:** `{pdf_pages}`")
+                        if pdf_pages != len(xhtml_files):
+                            msg = f"Page count mismatch: Input PDF has {pdf_pages} pages, Output has {len(xhtml_files)} XHTML files."
+                            logs["static"].append(f"❌ **[PAGINATION ERROR]** {msg}")
+                            log_issue("Pagination", "ERROR", "Package Root", "Page Count", msg)
+                            logs["error"] += 1
+                        else:
+                            logs["static"].append("✅ **[PASS]** Pagination count matches Input PDF.")
+                            logs["pass"] += 1
+                    gc.collect()
 
-                # Step 1: TOC
-                update_progress(1, 0.26, "Validating TOC navigation links and anchors...")
-                if st.session_state.check_options["toc"]:
-                    if not toc_files:
-                        msg = "No TOC file (toc.ncx / nav.xhtml) found in package."
-                        logs["static"].append(f"❌ **[TOC ERROR]** {msg}")
-                        log_issue("TOC", "ERROR", "Package Root", "TOC File", msg)
-                        logs["error"] += 1
-                    else:
-                        for toc_path in toc_files:
-                            toc_name = os.path.basename(toc_path)
-                            with open(toc_path, 'r', encoding='utf-8') as f:
-                                toc_soup = BeautifulSoup(f.read(), 'lxml')
-                                links = toc_soup.find_all('a') or toc_soup.find_all('content')
-                                for link in links:
-                                    href = link.get('href') or link.get('src')
-                                    if href:
-                                        target_file = href.split('#')[0]
-                                        target_id = href.split('#')[1] if '#' in href else None
-                                        target_path = os.path.normpath(os.path.join(os.path.dirname(toc_path), target_file))
-                                        if not os.path.exists(target_path):
-                                            msg = f"Broken file link '{href}'."
-                                            logs["static"].append(f"❌ **[TOC ERROR]** `{toc_name}`: {msg}")
-                                            log_issue("TOC", "ERROR", toc_name, href, msg)
-                                            logs["error"] += 1
-                                        elif target_id:
-                                            with open(target_path, 'r', encoding='utf-8') as tf:
-                                                if f'id="{target_id}"' not in tf.read():
-                                                    msg = f"Broken anchor ID '#{target_id}' in '{target_file}'."
-                                                    logs["static"].append(f"❌ **[TOC ERROR]** `{toc_name}`: {msg}")
-                                                    log_issue("TOC", "ERROR", toc_name, href, msg)
-                                                    logs["error"] += 1
-                        logs["static"].append("✅ **[PASS]** TOC navigation links validated.")
-                        logs["pass"] += 1
+                    # Step 1: TOC
+                    update_progress(1, 0.26, "Validating TOC navigation links and anchors...")
+                    if st.session_state.check_options["toc"]:
+                        if not toc_files:
+                            msg = "No TOC file (toc.ncx / nav.xhtml) found in package."
+                            logs["static"].append(f"❌ **[TOC ERROR]** {msg}")
+                            log_issue("TOC", "ERROR", "Package Root", "TOC File", msg)
+                            logs["error"] += 1
+                        else:
+                            for toc_path in toc_files:
+                                toc_name = os.path.basename(toc_path)
+                                with open(toc_path, 'r', encoding='utf-8') as f:
+                                    toc_soup = BeautifulSoup(f.read(), 'lxml')
+                                    links = toc_soup.find_all('a') or toc_soup.find_all('content')
+                                    for link in links:
+                                        href = link.get('href') or link.get('src')
+                                        if href:
+                                            target_file = href.split('#')[0]
+                                            target_id = href.split('#')[1] if '#' in href else None
+                                            target_path = os.path.normpath(os.path.join(os.path.dirname(toc_path), target_file))
+                                            if not os.path.exists(target_path):
+                                                msg = f"Broken file link '{href}'."
+                                                logs["static"].append(f"❌ **[TOC ERROR]** `{toc_name}`: {msg}")
+                                                log_issue("TOC", "ERROR", toc_name, href, msg)
+                                                logs["error"] += 1
+                                            elif target_id:
+                                                with open(target_path, 'r', encoding='utf-8') as tf:
+                                                    if f'id="{target_id}"' not in tf.read():
+                                                        msg = f"Broken anchor ID '#{target_id}' in '{target_file}'."
+                                                        logs["static"].append(f"❌ **[TOC ERROR]** `{toc_name}`: {msg}")
+                                                        log_issue("TOC", "ERROR", toc_name, href, msg)
+                                                        logs["error"] += 1
+                            logs["static"].append("✅ **[PASS]** TOC navigation links validated.")
+                            logs["pass"] += 1
 
-                # Step 2: Alt Text & Footer Markers
-                update_progress(2, 0.42, "Checking image alt text and footer page markers...")
-                for html_path in xhtml_files:
-                    filename = os.path.basename(html_path)
-                    with open(html_path, 'r', encoding='utf-8') as f:
-                        soup = BeautifulSoup(f.read(), 'lxml')
-                        if st.session_state.check_options["pagination"]:
-                            footer_pg = soup.find('footer')
-                            pg_trigger = footer_pg.find(attrs={"qNum": re.compile(r"^pg_\d+$")}) if footer_pg else None
-                            if not pg_trigger:
-                                msg = "Footer Page Number trigger (qNum='pg_X') is missing."
-                                logs["static"].append(f"⚠️ **[PAGINATION WARNING]** `{filename}`: {msg}")
-                                log_issue("Pagination", "WARNING", filename, "footer > qNum", msg)
-                                logs["warning"] += 1
-
-                        if st.session_state.check_options["alt_text"]:
-                            for img in soup.find_all('img'):
-                                alt = img.get('alt')
-                                src = img.get('src', 'unknown')
-                                role = img.get('role', '')
-                                if alt is None:
-                                    msg = f"Missing 'alt' attribute for image '{src}'."
-                                    logs["static"].append(f"❌ **[ALT ERROR]** `{filename}`: {msg}")
-                                    log_issue("Alt Text", "ERROR", filename, src, msg)
-                                    logs["error"] += 1
-                                elif alt.strip() == "" and role not in ['presentation', 'none']:
-                                    msg = f"Empty 'alt' attribute for image '{src}'."
-                                    logs["static"].append(f"⚠️ **[ALT WARNING]** `{filename}`: {msg}")
-                                    log_issue("Alt Text", "WARNING", filename, src, msg)
+                    # Step 2: Alt Text & Footer Markers
+                    update_progress(2, 0.42, "Checking image alt text and footer page markers...")
+                    for html_path in xhtml_files:
+                        filename = os.path.basename(html_path)
+                        with open(html_path, 'r', encoding='utf-8') as f:
+                            soup = BeautifulSoup(f.read(), 'lxml')
+                            if st.session_state.check_options["pagination"]:
+                                footer_pg = soup.find('footer')
+                                pg_trigger = footer_pg.find(attrs={"qNum": re.compile(r"^pg_\d+$")}) if footer_pg else None
+                                if not pg_trigger:
+                                    msg = "Footer Page Number trigger (qNum='pg_X') is missing."
+                                    logs["static"].append(f"⚠️ **[PAGINATION WARNING]** `{filename}`: {msg}")
+                                    log_issue("Pagination", "WARNING", filename, "footer > qNum", msg)
                                     logs["warning"] += 1
 
-                # Step 3 & 4: Interactive Functionality & NVDA
-                if st.session_state.check_options["functionality"] or st.session_state.check_options["nvda"]:
-                    with sync_playwright() as p:
-                        chromium_path = "/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None
-                        browser = p.chromium.launch(
-                            executable_path=chromium_path,
-                            headless=True,
-                            args=["--no-sandbox", "--disable-dev-shm-usage"]
-                        )
-                        page = browser.new_page()
-
-                        for idx, html_path in enumerate(xhtml_files):
-                            filename = os.path.basename(html_path)
-                            pct = 0.45 + (0.45 * ((idx + 1) / max(len(xhtml_files), 1)))
-                            active_step = 4 if pct > 0.70 else 3
-                            update_progress(active_step, pct, f"Validating Functionality & NVDA on {filename} ({idx+1}/{len(xhtml_files)})...")
-
-                            file_url = f"file:///{os.path.abspath(html_path).replace(os.sep, '/')}"
-                            page.goto(file_url, wait_until="domcontentloaded")
-                            page.wait_for_timeout(150)
-
-                            qnum_count = page.locator("[qNum]").count()
-                            ans_count = page.locator("[ansBlock]").count()
-                            if qnum_count == 0 and ans_count == 0:
-                                continue
-
-                            logs["func"].append(f"#### 📄 `{filename}` — Triggers: `{qnum_count}` | Answer Blocks: `{ans_count}`")
-
-                            for i in range(qnum_count):
-                                page.reload(wait_until="domcontentloaded")
-                                page.wait_for_timeout(100)
-                                el = page.locator("[qNum]").nth(i)
-                                q_val = el.get_attribute("qNum") or f"qNum_{i}"
-                                label = (el.inner_text() or "").strip().replace('\n', ' ') or q_val
-
-                                if re.match(r"^pg_\d+$", q_val):
-                                    t_type, expected_prefix = "PAGE NUMBER", f"{q_val}_"
-                                elif "#" in q_val:
-                                    t_type, expected_prefix = "OPTION NUMBER", q_val
-                                else:
-                                    t_type, expected_prefix = "QUESTION NUMBER", q_val
-
-                                if st.session_state.check_options["nvda"] and el.get_attribute("tabindex") == "-1":
-                                    msg = f"[{t_type}] '{label}' ({q_val}) has tabindex='-1' (Unreachable via NVDA Tab key)."
-                                    logs["func"].append(f"❌ **[NVDA ERROR]** {msg}")
-                                    log_issue("NVDA Accessibility", "ERROR", filename, q_val, msg)
-                                    logs["error"] += 1
-
-                                if st.session_state.check_options["functionality"]:
-                                    clicked, click_err = safe_trigger_click(el)
-                                    if not clicked:
-                                        msg = f"[{t_type}] '{label}' ({q_val}) could not be clicked ({click_err})."
-                                        logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
-                                        log_issue("Functionality", "ERROR", filename, q_val, msg)
+                            if st.session_state.check_options["alt_text"]:
+                                for img in soup.find_all('img'):
+                                    alt = img.get('alt')
+                                    src = img.get('src', 'unknown')
+                                    role = img.get('role', '')
+                                    if alt is None:
+                                        msg = f"Missing 'alt' attribute for image '{src}'."
+                                        logs["static"].append(f"❌ **[ALT ERROR]** `{filename}`: {msg}")
+                                        log_issue("Alt Text", "ERROR", filename, src, msg)
                                         logs["error"] += 1
-                                        continue
+                                    elif alt.strip() == "" and role not in ['presentation', 'none']:
+                                        msg = f"Empty 'alt' attribute for image '{src}'."
+                                        logs["static"].append(f"⚠️ **[ALT WARNING]** `{filename}`: {msg}")
+                                        log_issue("Alt Text", "WARNING", filename, src, msg)
+                                        logs["warning"] += 1
+                    gc.collect()
 
-                                    page.wait_for_timeout(100)
-                                    new_exp = el.get_attribute("aria-expanded")
-                                    matching_ans = page.locator(f"[ansBlock^='{expected_prefix}']")
-                                    match_count = matching_ans.count()
-                                    revealed = sum(
-                                        1 for j in range(match_count)
-                                        if "student-hide" not in (matching_ans.nth(j).get_attribute("class") or "")
-                                        or matching_ans.nth(j).get_attribute("aria-pressed") == "true"
-                                    )
+                    # Step 3 & 4: Interactive Functionality & NVDA (Low-Memory Single Load per Page)
+                    if st.session_state.check_options["functionality"] or st.session_state.check_options["nvda"]:
+                        with sync_playwright() as p:
+                            chromium_path = "/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None
+                            browser = p.chromium.launch(
+                                executable_path=chromium_path,
+                                headless=True,
+                                args=[
+                                    "--no-sandbox",
+                                    "--disable-dev-shm-usage",
+                                    "--disable-gpu",
+                                    "--single-process"
+                                ]
+                            )
+                            context = browser.new_context()
+                            page = context.new_page()
 
-                                    if match_count > 0 and revealed == match_count and new_exp == "true":
-                                        logs["func"].append(f"✅ **[PASS]** [{t_type}] `{label}` (`{q_val}`) -> Revealed `{revealed}/{match_count}` answers.")
-                                        logs["pass"] += 1
+                            for idx, html_path in enumerate(xhtml_files):
+                                filename = os.path.basename(html_path)
+                                pct = 0.45 + (0.45 * ((idx + 1) / max(len(xhtml_files), 1)))
+                                active_step = 4 if pct > 0.70 else 3
+                                update_progress(active_step, pct, f"Validating Functionality & NVDA on {filename} ({idx+1}/{len(xhtml_files)})...")
+
+                                file_url = f"file:///{os.path.abspath(html_path).replace(os.sep, '/')}"
+                                page.goto(file_url, wait_until="domcontentloaded")
+                                page.wait_for_timeout(80)
+
+                                qnum_count = page.locator("[qNum]").count()
+                                ans_count = page.locator("[ansBlock]").count()
+                                if qnum_count == 0 and ans_count == 0:
+                                    continue
+
+                                logs["func"].append(f"#### 📄 `{filename}` — Triggers: `{qnum_count}` | Answer Blocks: `{ans_count}`")
+
+                                for i in range(qnum_count):
+                                    reset_page_answers(page)
+                                    el = page.locator("[qNum]").nth(i)
+                                    q_val = el.get_attribute("qNum") or f"qNum_{i}"
+                                    label = (el.inner_text() or "").strip().replace('\n', ' ') or q_val
+
+                                    if re.match(r"^pg_\d+$", q_val):
+                                        t_type, expected_prefix = "PAGE NUMBER", f"{q_val}_"
+                                    elif "#" in q_val:
+                                        t_type, expected_prefix = "OPTION NUMBER", q_val
                                     else:
-                                        msg = f"[{t_type}] '{label}' ({q_val}) -> aria-expanded='{new_exp}', Revealed {revealed}/{match_count} answers."
-                                        logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
-                                        log_issue("Functionality", "ERROR", filename, q_val, msg)
+                                        t_type, expected_prefix = "QUESTION NUMBER", q_val
+
+                                    if st.session_state.check_options["nvda"] and el.get_attribute("tabindex") == "-1":
+                                        msg = f"[{t_type}] '{label}' ({q_val}) has tabindex='-1' (Unreachable via NVDA Tab key)."
+                                        logs["func"].append(f"❌ **[NVDA ERROR]** {msg}")
+                                        log_issue("NVDA Accessibility", "ERROR", filename, q_val, msg)
                                         logs["error"] += 1
 
-                            page.reload(wait_until="domcontentloaded")
-                            page.wait_for_timeout(100)
-                            ans_blocks = page.locator("[ansBlock]")
-                            for i in range(ans_blocks.count()):
-                                ans_el = ans_blocks.nth(i)
-                                ans_id = ans_el.get_attribute("ansBlock") or f"ansBlock_{i}"
-                                if st.session_state.check_options["nvda"] and ans_el.get_attribute("tabindex") == "-1":
-                                    msg = f"[ANSWER BOX] '{ans_id}' has tabindex='-1' (Unreachable via NVDA Tab key)."
-                                    logs["func"].append(f"❌ **[NVDA ERROR]** {msg}")
-                                    log_issue("NVDA Accessibility", "ERROR", filename, ans_id, msg)
-                                    logs["error"] += 1
+                                    if st.session_state.check_options["functionality"]:
+                                        clicked, click_err = safe_trigger_click(el)
+                                        if not clicked:
+                                            msg = f"[{t_type}] '{label}' ({q_val}) could not be clicked ({click_err})."
+                                            logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
+                                            log_issue("Functionality", "ERROR", filename, q_val, msg)
+                                            logs["error"] += 1
+                                            continue
 
-                                if st.session_state.check_options["functionality"]:
-                                    clicked, click_err = safe_trigger_click(ans_el)
-                                    if not clicked:
-                                        msg = f"[ANSWER BOX] '{ans_id}' click interaction failed ({click_err})."
-                                        logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
-                                        log_issue("Functionality", "ERROR", filename, ans_id, msg)
+                                        page.wait_for_timeout(60)
+                                        new_exp = el.get_attribute("aria-expanded")
+                                        matching_ans = page.locator(f"[ansBlock^='{expected_prefix}']")
+                                        match_count = matching_ans.count()
+                                        revealed = sum(
+                                            1 for j in range(match_count)
+                                            if "student-hide" not in (matching_ans.nth(j).get_attribute("class") or "")
+                                            or matching_ans.nth(j).get_attribute("aria-pressed") == "true"
+                                        )
+
+                                        if match_count > 0 and revealed == match_count and new_exp == "true":
+                                            logs["func"].append(f"✅ **[PASS]** [{t_type}] `{label}` (`{q_val}`) -> Revealed `{revealed}/{match_count}` answers.")
+                                            logs["pass"] += 1
+                                        else:
+                                            msg = f"[{t_type}] '{label}' ({q_val}) -> aria-expanded='{new_exp}', Revealed {revealed}/{match_count} answers."
+                                            logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
+                                            log_issue("Functionality", "ERROR", filename, q_val, msg)
+                                            logs["error"] += 1
+
+                                reset_page_answers(page)
+                                ans_blocks = page.locator("[ansBlock]")
+                                for i in range(ans_blocks.count()):
+                                    ans_el = ans_blocks.nth(i)
+                                    ans_id = ans_el.get_attribute("ansBlock") or f"ansBlock_{i}"
+                                    if st.session_state.check_options["nvda"] and ans_el.get_attribute("tabindex") == "-1":
+                                        msg = f"[ANSWER BOX] '{ans_id}' has tabindex='-1' (Unreachable via NVDA Tab key)."
+                                        logs["func"].append(f"❌ **[NVDA ERROR]** {msg}")
+                                        log_issue("NVDA Accessibility", "ERROR", filename, ans_id, msg)
                                         logs["error"] += 1
-                                        continue
 
-                                    page.wait_for_timeout(80)
-                                    pressed = ans_el.get_attribute("aria-pressed")
-                                    cls = ans_el.get_attribute("class") or ""
-                                    sr_text = ans_el.locator(".text-hidden").inner_text().strip() if ans_el.locator(".text-hidden").count() > 0 else ""
+                                    if st.session_state.check_options["functionality"]:
+                                        clicked, click_err = safe_trigger_click(ans_el)
+                                        if not clicked:
+                                            msg = f"[ANSWER BOX] '{ans_id}' click interaction failed ({click_err})."
+                                            logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
+                                            log_issue("Functionality", "ERROR", filename, ans_id, msg)
+                                            logs["error"] += 1
+                                            continue
 
-                                    if pressed == "true" or "student-hide" not in cls:
-                                        logs["func"].append(f"✅ **[PASS]** [ANSWER BOX] `{ans_id}` -> Visible | NVDA reads: `{sr_text}`")
-                                        logs["pass"] += 1
-                                    else:
-                                        msg = f"[ANSWER BOX] '{ans_id}' clicked, but answer content remained hidden."
-                                        logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
-                                        log_issue("Functionality", "ERROR", filename, ans_id, msg)
-                                        logs["error"] += 1
+                                        page.wait_for_timeout(50)
+                                        pressed = ans_el.get_attribute("aria-pressed")
+                                        cls = ans_el.get_attribute("class") or ""
+                                        sr_text = ans_el.locator(".text-hidden").inner_text().strip() if ans_el.locator(".text-hidden").count() > 0 else ""
 
-                        browser.close()
+                                        if pressed == "true" or "student-hide" not in cls:
+                                            logs["func"].append(f"✅ **[PASS]** [ANSWER BOX] `{ans_id}` -> Visible | NVDA reads: `{sr_text}`")
+                                            logs["pass"] += 1
+                                        else:
+                                            msg = f"[ANSWER BOX] '{ans_id}' clicked, but answer content remained hidden."
+                                            logs["func"].append(f"❌ **[FUNC ERROR]** {msg}")
+                                            log_issue("Functionality", "ERROR", filename, ans_id, msg)
+                                            logs["error"] += 1
 
-                # Step 5: Report Generation
-                update_progress(5, 0.96, "Generating error report...")
-                time.sleep(0.2)
-                total_duration = time.time() - start_ts
+                            context.close()
+                            browser.close()
+                        gc.collect()
 
-                for s in steps:
-                    s[1] = "DONE"
-                progress_bar.progress(1.0)
-                status_banner.markdown(f"""
-                <div style="display:flex; justify-content:space-between; align-items:center; margin:14px 0 6px 0; padding:10px 14px; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:10px;">
-                    <span style="color:#059669; font-weight:700; font-size:14px;">✅ QA Validation Completed Successfully</span>
-                    <span style="font-family:'JetBrains Mono', monospace; color:#047857; font-weight:700; font-size:13px;">
-                        100% &nbsp;|&nbsp; ⏱️ Total Time: {total_duration:.2f}s
-                    </span>
-                </div>
-                """, unsafe_allow_html=True)
-                checklist_area.markdown(render_checklist(steps), unsafe_allow_html=True)
+                    # Step 5: Report Generation
+                    update_progress(5, 0.96, "Generating error report...")
+                    time.sleep(0.15)
+                    total_duration = time.time() - start_ts
 
-                st.session_state.qa_results = logs
-                st.session_state.last_run_meta = {
-                    "file_name": output_file.name,
-                    "started_at": started_str,
-                    "duration": f"{total_duration:.2f}s"
-                }
+                    for s in steps:
+                        s[1] = "DONE"
+                    progress_bar.progress(1.0)
+                    status_banner.markdown(f"""
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin:14px 0 6px 0; padding:10px 14px; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:10px;">
+                        <span style="color:#059669; font-weight:700; font-size:14px;">✅ QA Validation Completed Successfully</span>
+                        <span style="font-family:'JetBrains Mono', monospace; color:#047857; font-weight:700; font-size:13px;">
+                            100% &nbsp;|&nbsp; ⏱️ Total Time: {total_duration:.2f}s
+                        </span>
+                    </div>
+                    """, unsafe_allow_html=True)
+                    checklist_area.markdown(render_checklist(steps), unsafe_allow_html=True)
+
+                    st.session_state.qa_results = logs
+                    st.session_state.last_run_meta = {
+                        "file_name": output_file.name,
+                        "started_at": started_str,
+                        "duration": f"{total_duration:.2f}s"
+                    }
+
+            except Exception as fatal_err:
+                st.error(f"Validation encountered an unexpected error: {fatal_err}")
 
     # KPI Summary Cards & Download Button
     if st.session_state.qa_results:
