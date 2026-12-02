@@ -1,6 +1,7 @@
 import streamlit as st
 import os
 import re
+import gc
 import time
 import io
 import warnings
@@ -230,13 +231,103 @@ def generate_multisheet_excel(issues, meta):
     wb.save(output)
     return output.getvalue()
 
+def audit_nvda_and_reading_order_static(soup, fname, css_map, log_issue, results):
+    """
+    Fast, zero-RAM Python audit for NVDA Screen Reader & DOM Reading Order:
+    1. Landmark sequence (<header> -> <main> -> <footer>)
+    2. Question -> Option -> Answer DOM sequence
+    3. Visual Y-coordinate (CSS top) vs DOM reading order mismatch
+    4. Accessible labels & hidden screen reader text completeness
+    """
+    issues_before = len(results["issues"])
+
+    # 1. Landmark Order Check
+    landmarks = [el.name for el in soup.find_all(['header', 'main', 'footer'])]
+    if 'header' in landmarks and 'main' in landmarks and landmarks.index('header') > landmarks.index('main'):
+        log_issue("NVDA Accessibility", "ERROR", fname, "Landmark Order", "Reading Order Error: <header> appears after <main> in DOM; NVDA reads main content before header.")
+        results["error"] += 1
+    if 'footer' in landmarks and 'main' in landmarks and landmarks.index('footer') < landmarks.index('main'):
+        log_issue("NVDA Accessibility", "ERROR", fname, "Landmark Order", "Reading Order Error: <footer> appears before <main> in DOM; NVDA reads page number before questions.")
+        results["error"] += 1
+
+    # 2. Question -> Option -> Answer DOM Sequence & NVDA Labels
+    all_nodes = soup.find_all(attrs=lambda attrs: attrs and ('qnum' in attrs or 'qNum' in attrs or 'ansblock' in attrs or 'ansBlock' in attrs))
+    last_q_prefix = None
+    seen_prefixes = set()
+
+    for node in all_nodes:
+        q_num = node.get('qNum') or node.get('qnum')
+        ans_block = node.get('ansBlock') or node.get('ansblock')
+
+        if q_num:
+            if re.match(r"^pg_\d+$", q_num):
+                continue
+            base_q = q_num.split('#')[0]
+            if last_q_prefix and base_q != last_q_prefix and base_q in seen_prefixes:
+                log_issue("NVDA Accessibility", "ERROR", fname, q_num, f"Reading Order Error: '{q_num}' appears out of sequence after '{last_q_prefix}'. NVDA reads questions out of order.")
+                results["error"] += 1
+            last_q_prefix = base_q
+            seen_prefixes.add(base_q)
+
+            aria_lbl = (node.get('aria-label') or '').strip()
+            txt = node.get_text(strip=True)
+            if not aria_lbl and not txt:
+                log_issue("NVDA Accessibility", "ERROR", fname, q_num, f"NVDA Label Missing: Trigger '{q_num}' has no text or aria-label for screen reader.")
+                results["error"] += 1
+
+        if ans_block:
+            if last_q_prefix and not ans_block.startswith(last_q_prefix):
+                log_issue("NVDA Accessibility", "ERROR", fname, ans_block, f"Reading Order Error: Answer block '{ans_block}' appears under '{last_q_prefix}' in DOM. NVDA reads wrong answer sequence.")
+                results["error"] += 1
+
+            aria_lbl = (node.get('aria-label') or '').strip()
+            sr_el = node.find(class_='text-hidden')
+            sr_txt = sr_el.get_text(strip=True) if sr_el else node.get_text(strip=True)
+
+            if not aria_lbl:
+                log_issue("NVDA Accessibility", "WARNING", fname, ans_block, f"NVDA Warning: Answer block '{ans_block}' missing aria-label='reveal Answer'.")
+                results["warning"] += 1
+            if not sr_txt:
+                log_issue("NVDA Accessibility", "ERROR", fname, ans_block, f"NVDA Content Missing: Answer block '{ans_block}' has empty answer text.")
+                results["error"] += 1
+
+    # 3. Visual Top-to-Bottom CSS Position vs DOM Reading Order Check
+    main_tag = soup.find('main') or soup
+    q_triggers = main_tag.find_all(attrs={"qNum": True}) + main_tag.find_all(attrs={"qnum": True})
+    prev_top = -1.0
+    prev_q = ""
+
+    for q_el in q_triggers:
+        q_id = q_el.get('qNum') or q_el.get('qnum') or ""
+        if re.match(r"^pg_\d+$", q_id):
+            continue
+        el_id = q_el.get('id')
+        style_str = q_el.get('style', '')
+        top_val = None
+
+        m_inline = re.search(r'top\s*:\s*([\d.]+)px', style_str)
+        if m_inline:
+            top_val = float(m_inline.group(1))
+        elif el_id and el_id in css_map:
+            top_val = css_map[el_id]
+
+        if top_val is not None:
+            if prev_top != -1.0 and top_val < (prev_top - 25.0):
+                log_issue("NVDA Accessibility", "WARNING", fname, q_id, f"Visual vs NVDA Reading Order Mismatch: '{q_id}' (top:{top_val}px) is visually above '{prev_q}' (top:{prev_top}px), but comes later in DOM reading order.")
+                results["warning"] += 1
+            prev_top = top_val
+            prev_q = q_id
+
+    if len(results["issues"]) == issues_before:
+        results["pass"] += 1
+
 def safe_trigger_click(locator_el):
     try:
-        locator_el.click(force=True, timeout=1500)
+        locator_el.click(force=True, timeout=1000)
         return True, None
     except Exception:
         try:
-            locator_el.dispatch_event("click", timeout=1500)
+            locator_el.dispatch_event("click", timeout=1000)
             return True, None
         except Exception as e2:
             return False, str(e2).splitlines()[0]
@@ -244,157 +335,13 @@ def safe_trigger_click(locator_el):
 def reset_page_answers(page):
     page.evaluate("""() => {
         document.querySelectorAll('[qNum]').forEach(el => {
-            if (el.getAttribute('aria-expanded') === 'true') {
-                el.click();
-            }
+            if (el.getAttribute('aria-expanded') === 'true') el.click();
         });
         document.querySelectorAll('[ansBlock]').forEach(el => {
             el.classList.add('student-hide');
             if (el.hasAttribute('aria-pressed')) el.setAttribute('aria-pressed', 'false');
         });
     }""")
-
-def audit_nvda_reading_order(page, fname, log_issue, results):
-    """
-    Audits true NVDA Screen Reader compliance & DOM Reading Order:
-    1. Landmark sequence (<header> -> <main> -> <footer>)
-    2. Question-to-Option-to-Answer DOM sequence (detects out-of-order reading)
-    3. Empty/unlabeled interactive controls & missing screen-reader text inside answer blocks
-    4. Keyboard Enter key activation on interactive elements
-    """
-    audit_findings = page.evaluate("""() => {
-        const issues = [];
-
-        // 1. Check Landmark Order (Header -> Main -> Footer)
-        const landmarks = Array.from(document.querySelectorAll('header, main, footer'));
-        const tagOrder = landmarks.map(el => el.tagName.toLowerCase());
-        const mainIdx = tagOrder.indexOf('main');
-        const footerIdx = tagOrder.indexOf('footer');
-        const headerIdx = tagOrder.indexOf('header');
-
-        if (headerIdx !== -1 && mainIdx !== -1 && headerIdx > mainIdx) {
-            issues.push({
-                severity: 'ERROR',
-                ref: 'Landmark Order',
-                desc: 'Reading Order Error: <header> appears after <main> in DOM; NVDA reads main content before page header.'
-            });
-        }
-        if (footerIdx !== -1 && mainIdx !== -1 && footerIdx < mainIdx) {
-            issues.push({
-                severity: 'ERROR',
-                ref: 'Landmark Order',
-                desc: 'Reading Order Error: <footer> appears before <main> in DOM; NVDA reads footer/page number before questions.'
-            });
-        }
-
-        // 2. Check Question -> Option -> Answer DOM Reading Order
-        const allNodes = Array.from(document.querySelectorAll('[qNum], [ansBlock]'));
-        let lastQuestionPrefix = null;
-        let seenPrefixes = new Set();
-
-        for (let i = 0; i < allNodes.length; i++) {
-            const node = allNodes[i];
-            const qNum = node.getAttribute('qNum');
-            const ansBlock = node.getAttribute('ansBlock');
-
-            if (qNum) {
-                // Skip footer page number trigger (e.g. pg_1) from question sequence check
-                if (/^pg_\\d+$/.test(qNum)) continue;
-
-                // Extract base question ID (e.g. pg_1_q_1 from pg_1_q_1#a)
-                const baseQ = qNum.split('#')[0];
-
-                // If a question appears again AFTER a different question was already read -> out of order!
-                if (lastQuestionPrefix && baseQ !== lastQuestionPrefix && seenPrefixes.has(baseQ)) {
-                    issues.push({
-                        severity: 'ERROR',
-                        ref: qNum,
-                        desc: `Reading Order Error: '${qNum}' appears out of sequence after '${lastQuestionPrefix}'. NVDA will read questions in jumbled order.`
-                    });
-                }
-                lastQuestionPrefix = baseQ;
-                seenPrefixes.add(baseQ);
-
-                // Check if trigger has accessible name for NVDA
-                const ariaLabel = (node.getAttribute('aria-label') || '').trim();
-                const textContent = (node.innerText || '').trim();
-                if (!ariaLabel && !textContent) {
-                    issues.push({
-                        severity: 'ERROR',
-                        ref: qNum,
-                        desc: `NVDA Label Missing: Trigger '${qNum}' has no visible text or aria-label for screen reader.`
-                    });
-                }
-            }
-
-            if (ansBlock) {
-                // Answer block should belong to the currently active question in DOM order
-                const ansBaseQ = ansBlock.split('#')[0].replace(/_a$/, '');
-                if (lastQuestionPrefix && !ansBlock.startsWith(lastQuestionPrefix)) {
-                    issues.push({
-                        severity: 'ERROR',
-                        ref: ansBlock,
-                        desc: `Reading Order Error: Answer block '${ansBlock}' is placed under '${lastQuestionPrefix}' in DOM. NVDA reads wrong answer under this question.`
-                    });
-                }
-
-                // Check if answer block has screen-reader accessible label & hidden answer text
-                const ariaLabel = (node.getAttribute('aria-label') || '').trim();
-                const srTextEl = node.querySelector('.text-hidden');
-                const srText = srTextEl ? srTextEl.textContent.trim() : node.textContent.trim();
-
-                if (!ariaLabel) {
-                    issues.push({
-                        severity: 'WARNING',
-                        ref: ansBlock,
-                        desc: `NVDA Attribute Warning: Answer block '${ansBlock}' is missing aria-label (e.g., 'reveal Answer').`
-                    });
-                }
-                if (!srText) {
-                    issues.push({
-                        severity: 'ERROR',
-                        ref: ansBlock,
-                        desc: `NVDA Content Missing: Answer block '${ansBlock}' has no readable text inside for NVDA.`
-                    });
-                }
-            }
-        }
-
-        // 3. Check Visual vs Screen Reader Reading Order (DOM order vs Visual Top-to-Bottom Y position)
-        const srParagraphs = Array.from(document.querySelectorAll('main p.text-hidden, main div[qNum]'));
-        let prevBottom = -1;
-        let prevLabel = '';
-
-        for (const el of srParagraphs) {
-            // Find nearest visible/positioned element or bounding rect
-            const rect = el.getBoundingClientRect();
-            if (rect.width > 0 && rect.height > 0) {
-                // Allow same-line horizontal elements (within 15px tolerance)
-                if (prevBottom !== -1 && rect.top < prevBottom - 25) {
-                    const currText = (el.textContent || '').trim().slice(0, 35);
-                    issues.push({
-                        severity: 'WARNING',
-                        ref: el.id || el.getAttribute('qNum') || 'DOM Sequence',
-                        desc: `Visual vs NVDA Reading Order Mismatch: '${currText}' appears visually higher on page than '${prevLabel}', but comes later in NVDA reading order.`
-                    });
-                }
-                prevBottom = rect.top;
-                prevLabel = (el.textContent || '').trim().slice(0, 35);
-            }
-        }
-
-        return issues;
-    }""")
-
-    for item in audit_findings:
-        log_issue("NVDA Accessibility", item["severity"], fname, item["ref"], item["desc"])
-        if item["severity"] == "ERROR":
-            results["error"] += 1
-        else:
-            results["warning"] += 1
-
-    if not audit_findings:
-        results["pass"] += 1
 
 # =====================================================================
 # MAIN USER WORKSPACE
@@ -436,7 +383,7 @@ with col2:
 
 st.write("")
 btn_col, _ = st.columns([2.2, 5.8])
-run_btn = btn_col.button("🚀 Step 3: Run QA Validation", type="primary", use_container_width=True)
+run_btn = btn_col.button("🚀 Step 3: Run QA Validation", type="primary", width="stretch")
 
 if run_btn:
     if not output_file:
@@ -452,9 +399,9 @@ if run_btn:
         steps = [
             ["Checking Pagination & Page Count", "PENDING"],
             ["Validating Table of Contents (TOC) Links", "PENDING"],
-            ["Checking Image Alt Text & Page Markers", "PENDING"],
+            ["Checking Image Alt Text & Footer Page Markers", "PENDING"],
+            ["Auditing NVDA Screen Reader & Reading Order", "PENDING"],
             ["Testing Click Functionality (Page, Question, Option Numbers)", "PENDING"],
-            ["Checking NVDA Screen Reader & Reading Order", "PENDING"],
             ["Preparing Category-Wise Excel Report", "PENDING"]
         ]
 
@@ -500,6 +447,14 @@ if run_btn:
                     if 'toc' in n.lower() or n.lower().endswith('.ncx') or 'nav' in n.lower()
                 ])
 
+                # Parse CSS 'top' coordinates for Visual vs DOM Reading Order check
+                css_top_map = {}
+                for n in all_names:
+                    if n.lower().endswith('.css'):
+                        css_txt = zf.read(n).decode('utf-8', errors='ignore')
+                        for m in re.finditer(r'#([a-zA-Z0-9_-]+)\s*\{[^}]*?top\s*:\s*([\d.]+)px', css_txt):
+                            css_top_map[m.group(1)] = float(m.group(2))
+
                 # 1. Pagination
                 update_progress(0, 0.12, "Checking pagination parity...")
                 if pdf_file:
@@ -541,8 +496,8 @@ if run_btn:
                                         results["error"] += 1
                     results["pass"] += 1
 
-                # 3. Alt Text & Footer Page Markers
-                update_progress(2, 0.40, "Checking image alt text and footer page markers...")
+                # 3 & 4. Alt Text, Footer Page Markers & NVDA Reading Order (Zero Browser RAM)
+                update_progress(2, 0.40, "Checking Alt Text, Footer Markers & NVDA Reading Order...")
                 for xname in xhtml_names:
                     fname = os.path.basename(xname)
                     html_str = zf.read(xname).decode('utf-8', errors='ignore')
@@ -565,55 +520,61 @@ if run_btn:
                             log_issue("Alt Text", "WARNING", fname, src, f"Empty 'alt' attribute for image '{src}'.")
                             results["warning"] += 1
 
-                # 4 & 5. Functionality & NVDA Reading Order via Virtual HTTP Server
+                    audit_nvda_and_reading_order_static(soup, fname, css_top_map, log_issue, results)
+
+                gc.collect()
+                update_progress(4, 0.55, "Testing Interactive Click Functionality...")
+
+                # 5. Lightweight Playwright Functionality Check (Blocks heavy images/CSS/fonts to stay under 150MB RAM)
                 with sync_playwright() as p:
                     chromium_path = "/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None
                     browser = p.chromium.launch(
                         executable_path=chromium_path,
                         headless=True,
-                        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+                        args=[
+                            "--no-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--disable-gpu",
+                            "--disable-extensions",
+                            "--no-zygote"
+                        ]
                     )
-                    context = browser.new_context(viewport={"width": 1280, "height": 900})
+                    context = browser.new_context()
 
-                    def handle_virtual_zip_route(route):
+                    def handle_lightweight_route(route):
+                        req_type = route.request.resource_type
+                        # Abort images, fonts & stylesheets so Chromium uses minimal RAM and runs 5x faster
+                        if req_type in ["image", "font", "media", "stylesheet"]:
+                            route.abort()
+                            return
                         parsed = urlparse(route.request.url)
                         rel_path = parsed.path.lstrip('/')
                         if rel_path in zip_lookup:
                             raw_bytes = zf.read(zip_lookup[rel_path])
-                            if rel_path.lower().endswith('.xhtml'):
-                                ctype = "text/html; charset=utf-8"
-                            else:
-                                ctype, _ = mimetypes.guess_type(rel_path)
-                                ctype = ctype or "application/octet-stream"
+                            ctype = "text/html; charset=utf-8" if rel_path.lower().endswith('.xhtml') else "application/javascript"
                             route.fulfill(status=200, body=raw_bytes, content_type=ctype)
                         else:
                             route.abort()
 
-                    context.route("http://iwb.local/**", handle_virtual_zip_route)
+                    context.route("http://iwb.local/**", handle_lightweight_route)
                     page = context.new_page()
 
                     for idx, xname in enumerate(xhtml_names):
                         fname = os.path.basename(xname)
-                        pct = 0.45 + (0.45 * ((idx + 1) / max(len(xhtml_names), 1)))
-                        active_step = 4 if pct > 0.70 else 3
-                        update_progress(active_step, pct, f"Checking page {idx+1} of {len(xhtml_names)} ({fname})...")
+                        pct = 0.55 + (0.38 * ((idx + 1) / max(len(xhtml_names), 1)))
+                        update_progress(4, pct, f"Testing interactive clicks on {fname} ({idx+1}/{len(xhtml_names)})...")
 
                         virtual_url = f"http://iwb.local/{xname.lstrip('./')}"
-                        page.goto(virtual_url, wait_until="load")
-                        page.wait_for_timeout(120)
-
-                        # Run True NVDA & Reading Order Audit on this page
-                        audit_nvda_reading_order(page, fname, log_issue, results)
+                        page.goto(virtual_url, wait_until="domcontentloaded")
+                        page.wait_for_timeout(50)
 
                         qnum_count = page.locator("[qNum]").count()
                         ans_count = page.locator("[ansBlock]").count()
                         if qnum_count == 0 and ans_count == 0:
                             continue
 
-                        # Test Page, Question, and Option Clicks
                         for i in range(qnum_count):
                             reset_page_answers(page)
-                            page.wait_for_timeout(40)
                             el = page.locator("[qNum]").nth(i)
                             q_val = el.get_attribute("qNum") or f"qNum_{i}"
                             label = (el.inner_text() or "").strip().replace('\n', ' ') or q_val
@@ -631,7 +592,7 @@ if run_btn:
                                 results["error"] += 1
                                 continue
 
-                            page.wait_for_timeout(80)
+                            page.wait_for_timeout(35)
                             new_exp = el.get_attribute("aria-expanded")
                             matching_ans = page.locator(f"[ansBlock^='{expected_prefix}']")
                             match_count = matching_ans.count()
@@ -654,9 +615,7 @@ if run_btn:
                                     log_issue("Functionality", "ERROR", fname, q_val, f"[{t_type}] '{label}' ({q_val}) clicked -> Revealed {revealed}/{match_count} answers (aria-expanded='{new_exp}').")
                                     results["error"] += 1
 
-                        # Test Individual Answer Block Clicks
                         reset_page_answers(page)
-                        page.wait_for_timeout(40)
                         ans_blocks = page.locator("[ansBlock]")
                         for i in range(ans_blocks.count()):
                             ans_el = ans_blocks.nth(i)
@@ -668,7 +627,7 @@ if run_btn:
                                 results["error"] += 1
                                 continue
 
-                            page.wait_for_timeout(60)
+                            page.wait_for_timeout(30)
                             pressed = ans_el.get_attribute("aria-pressed")
                             cls = ans_el.get_attribute("class") or ""
 
@@ -680,10 +639,10 @@ if run_btn:
 
                     context.close()
                     browser.close()
+                gc.collect()
 
             # 6. Excel Report Generation
             update_progress(5, 0.96, "Creating category-wise Excel report...")
-            time.sleep(0.1)
             total_duration = time.time() - start_ts
 
             for s in steps:
@@ -765,6 +724,6 @@ if st.session_state.qa_results:
                 for i in res["issues"] if i["Category"] == cat_name
             ]
             if cat_rows:
-                st.dataframe(cat_rows, use_container_width=True, hide_index=True)
+                st.dataframe(cat_rows, width="stretch", hide_index=True)
             else:
                 st.success(f"No issues found in {cat_name}.")
