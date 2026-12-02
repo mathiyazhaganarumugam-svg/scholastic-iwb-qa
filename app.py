@@ -75,4 +75,4 @@ def run_qa(extract_dir, pdf_path=None):
             toc_name = os.path.basename(toc_path)
             with open(toc_path, 'r', encoding='utf-8') as f:
                 toc_soup = BeautifulSoup(f.read(), 'lxml')
-                links = toc_soup.find_all('a') or toc_soup.
+                links = toc_soup.find_all('a') or toc_soup.find_all('content')
