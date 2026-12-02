@@ -30,8 +30,9 @@ st.markdown("""
         color: #0f172a !important;
         font-family: 'Plus Jakarta Sans', sans-serif !important;
     }
-    #MainMenu, footer, header {visibility: hidden;}
-    [data-testid="stToolbar"] {display: none !important;}
+    #MainMenu, footer {visibility: hidden;}
+header[data-testid="stHeader"] {background: transparent !important;}
+[data-testid="stToolbarActions"] {display: none !important;}
     .block-container {
         padding-top: 1.5rem !important;
         padding-bottom: 3rem !important;
