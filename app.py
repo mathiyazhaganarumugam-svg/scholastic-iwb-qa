@@ -6,7 +6,6 @@ import time
 import io
 import warnings
 import zipfile
-import mimetypes
 from urllib.parse import urlparse
 from datetime import datetime
 import fitz  # PyMuPDF
@@ -231,14 +230,57 @@ def generate_multisheet_excel(issues, meta):
     wb.save(output)
     return output.getvalue()
 
+def check_unclicked_answer_leaks_static(soup, fname, log_issue, results):
+    """
+    Detects answers that are prematurely visible BEFORE clicking (Initial Default State):
+    1. ansBlock missing 'student-hide' class on page load
+    2. Nested child spans inside student-hide missing aria-hidden='true' or having inline visible color/opacity overrides
+       (e.g., <span aria-hidden="true">5<span>x</span></span> where inner <span> leaks 'x' visibly!)
+    """
+    ans_blocks = soup.find_all(attrs=lambda a: a and ('ansBlock' in a or 'ansblock' in a))
+    for blk in ans_blocks:
+        ans_id = blk.get('ansBlock') or blk.get('ansblock') or 'unknown_ansBlock'
+        classes = blk.get('class') or []
+        pressed = blk.get('aria-pressed')
+        ans_text = blk.get_text(strip=True)
+
+        # Case 1: Answer block doesn't even have 'student-hide' initially or is already pressed
+        if 'student-hide' not in classes or pressed == 'true':
+            log_issue(
+                "Functionality", "ERROR", fname, ans_id,
+                f"[Initial State Leak] Answer '{ans_text}' ({ans_id}) is already revealed before clicking (missing 'student-hide' or aria-pressed='true')."
+            )
+            results["error"] += 1
+            continue
+
+        # Case 2: Nested child elements inside student-hide missing aria-hidden="true" or overriding style
+        # In Scholastic template, top-level visual spans inside ansBlock must have aria-hidden="true"
+        # and nested spans inside them can inherit CSS color/visibility unless properly styled.
+        direct_spans = blk.find_all('span', recursive=False)
+        for sp in direct_spans:
+            if sp.get('aria-hidden') != 'true' and 'text-hidden' not in (sp.get('class') or []):
+                log_issue(
+                    "Functionality", "ERROR", fname, ans_id,
+                    f"[Initial State Leak] Answer text '{sp.get_text(strip=True)}' inside {ans_id} is missing aria-hidden='true' and may appear visible before click."
+                )
+                results["error"] += 1
+
+            # Check nested child spans inside visual span (like <span>5<span>x</span></span>)
+            nested_spans = sp.find_all('span')
+            for nsp in nested_spans:
+                nsp_txt = nsp.get_text(strip=True)
+                nsp_classes = nsp.get('class') or []
+                nsp_style = (nsp.get('style') or '').lower()
+                if nsp_txt and ('color' in nsp_style or 'opacity' in nsp_style or 'visibility' in nsp_style or len(nsp_classes) > 0):
+                    # Flag nested styled spans inside student-hide blocks that can leak text before click
+                    if nsp.get('aria-hidden') != 'true':
+                        log_issue(
+                            "Functionality", "WARNING", fname, ans_id,
+                            f"[Potential Pre-Click Answer Leak] Nested <span class='{' '.join(nsp_classes)}'> containing '{nsp_txt}' inside {ans_id} may remain visible before clicking."
+                        )
+                        results["warning"] += 1
+
 def audit_nvda_and_reading_order_static(soup, fname, css_map, log_issue, results):
-    """
-    Fast, zero-RAM Python audit for NVDA Screen Reader & DOM Reading Order:
-    1. Landmark sequence (<header> -> <main> -> <footer>)
-    2. Question -> Option -> Answer DOM sequence
-    3. Visual Y-coordinate (CSS top) vs DOM reading order mismatch
-    4. Accessible labels & hidden screen reader text completeness
-    """
     issues_before = len(results["issues"])
 
     # 1. Landmark Order Check
@@ -401,7 +443,7 @@ if run_btn:
             ["Validating Table of Contents (TOC) Links", "PENDING"],
             ["Checking Image Alt Text & Footer Page Markers", "PENDING"],
             ["Auditing NVDA Screen Reader & Reading Order", "PENDING"],
-            ["Testing Click Functionality (Page, Question, Option Numbers)", "PENDING"],
+            ["Testing Pre-Click Visibility & Click-to-Reveal Functionality", "PENDING"],
             ["Preparing Category-Wise Excel Report", "PENDING"]
         ]
 
@@ -447,7 +489,6 @@ if run_btn:
                     if 'toc' in n.lower() or n.lower().endswith('.ncx') or 'nav' in n.lower()
                 ])
 
-                # Parse CSS 'top' coordinates for Visual vs DOM Reading Order check
                 css_top_map = {}
                 for n in all_names:
                     if n.lower().endswith('.css'):
@@ -496,8 +537,8 @@ if run_btn:
                                         results["error"] += 1
                     results["pass"] += 1
 
-                # 3 & 4. Alt Text, Footer Page Markers & NVDA Reading Order (Zero Browser RAM)
-                update_progress(2, 0.40, "Checking Alt Text, Footer Markers & NVDA Reading Order...")
+                # 3 & 4. Alt Text, Footer Markers, Pre-Click Leaks & NVDA Reading Order
+                update_progress(2, 0.40, "Checking Alt Text, Pre-Click Leaks & NVDA Reading Order...")
                 for xname in xhtml_names:
                     fname = os.path.basename(xname)
                     html_str = zf.read(xname).decode('utf-8', errors='ignore')
@@ -520,12 +561,13 @@ if run_btn:
                             log_issue("Alt Text", "WARNING", fname, src, f"Empty 'alt' attribute for image '{src}'.")
                             results["warning"] += 1
 
+                    check_unclicked_answer_leaks_static(soup, fname, log_issue, results)
                     audit_nvda_and_reading_order_static(soup, fname, css_top_map, log_issue, results)
 
                 gc.collect()
-                update_progress(4, 0.55, "Testing Interactive Click Functionality...")
+                update_progress(4, 0.55, "Testing Pre-Click Visibility & Interactive Clicks...")
 
-                # 5. Lightweight Playwright Functionality Check (Blocks heavy images/CSS/fonts to stay under 150MB RAM)
+                # 5. Lightweight Playwright Check (With CSS enabled to verify actual computed visibility before & after click!)
                 with sync_playwright() as p:
                     chromium_path = "/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None
                     browser = p.chromium.launch(
@@ -543,15 +585,19 @@ if run_btn:
 
                     def handle_lightweight_route(route):
                         req_type = route.request.resource_type
-                        # Abort images, fonts & stylesheets so Chromium uses minimal RAM and runs 5x faster
-                        if req_type in ["image", "font", "media", "stylesheet"]:
+                        if req_type in ["image", "font", "media"]:
                             route.abort()
                             return
                         parsed = urlparse(route.request.url)
                         rel_path = parsed.path.lstrip('/')
                         if rel_path in zip_lookup:
                             raw_bytes = zf.read(zip_lookup[rel_path])
-                            ctype = "text/html; charset=utf-8" if rel_path.lower().endswith('.xhtml') else "application/javascript"
+                            if rel_path.lower().endswith('.xhtml'):
+                                ctype = "text/html; charset=utf-8"
+                            elif rel_path.lower().endswith('.css'):
+                                ctype = "text/css; charset=utf-8"
+                            else:
+                                ctype = "application/javascript"
                             route.fulfill(status=200, body=raw_bytes, content_type=ctype)
                         else:
                             route.abort()
@@ -562,17 +608,57 @@ if run_btn:
                     for idx, xname in enumerate(xhtml_names):
                         fname = os.path.basename(xname)
                         pct = 0.55 + (0.38 * ((idx + 1) / max(len(xhtml_names), 1)))
-                        update_progress(4, pct, f"Testing interactive clicks on {fname} ({idx+1}/{len(xhtml_names)})...")
+                        update_progress(4, pct, f"Checking answer visibility & clicks on {fname} ({idx+1}/{len(xhtml_names)})...")
 
                         virtual_url = f"http://iwb.local/{xname.lstrip('./')}"
                         page.goto(virtual_url, wait_until="domcontentloaded")
-                        page.wait_for_timeout(50)
+                        page.wait_for_timeout(60)
+
+                        # A. Check BEFORE clicking: Is any child span inside .student-hide visibly rendered by CSS?
+                        leaked_answers = page.evaluate("""() => {
+                            const leaks = [];
+                            document.querySelectorAll('[ansBlock].student-hide').forEach(blk => {
+                                const ansId = blk.getAttribute('ansBlock') || 'unknown';
+                                const spans = blk.querySelectorAll('span');
+                                for (const sp of spans) {
+                                    // Ignore screen-reader-only .text-hidden spans (usually 1px clip)
+                                    if (sp.classList.contains('text-hidden') || sp.closest('.text-hidden')) continue;
+                                    const directText = Array.from(sp.childNodes)
+                                        .filter(n => n.nodeType === Node.TEXT_NODE)
+                                        .map(n => n.textContent.trim())
+                                        .join('');
+                                    if (!directText) continue;
+
+                                    const style = window.getComputedStyle(sp);
+                                    const isVisible = (
+                                        style.display !== 'none' &&
+                                        style.visibility !== 'hidden' &&
+                                        parseFloat(style.opacity || '1') > 0.05 &&
+                                        style.color !== 'rgba(0, 0, 0, 0)' &&
+                                        style.color !== 'transparent'
+                                    );
+                                    if (isVisible) {
+                                        leaks.push({ ansId, text: directText, color: style.color });
+                                        break;
+                                    }
+                                }
+                            });
+                            return leaks;
+                        }""")
+
+                        for leak in leaked_answers:
+                            log_issue(
+                                "Functionality", "ERROR", fname, leak["ansId"],
+                                f"[Answer Visible Before Click] Text '{leak['text']}' inside '{leak['ansId']}' is visibly rendered (color: {leak['color']}) before clicking!"
+                            )
+                            results["error"] += 1
 
                         qnum_count = page.locator("[qNum]").count()
                         ans_count = page.locator("[ansBlock]").count()
                         if qnum_count == 0 and ans_count == 0:
                             continue
 
+                        # B. Check Click-to-Reveal on Page, Question, Option Triggers
                         for i in range(qnum_count):
                             reset_page_answers(page)
                             el = page.locator("[qNum]").nth(i)
@@ -615,6 +701,7 @@ if run_btn:
                                     log_issue("Functionality", "ERROR", fname, q_val, f"[{t_type}] '{label}' ({q_val}) clicked -> Revealed {revealed}/{match_count} answers (aria-expanded='{new_exp}').")
                                     results["error"] += 1
 
+                        # C. Check Individual Answer Box Clicks
                         reset_page_answers(page)
                         ans_blocks = page.locator("[ansBlock]")
                         for i in range(ans_blocks.count()):
