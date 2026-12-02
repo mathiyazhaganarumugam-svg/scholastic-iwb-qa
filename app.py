@@ -30,11 +30,13 @@ st.markdown("""
         color: #0f172a !important;
         font-family: 'Plus Jakarta Sans', sans-serif !important;
     }
+    /* Keep Share button visible while hiding GitHub/Edit icons & footer */
     #MainMenu, footer {visibility: hidden;}
-header[data-testid="stHeader"] {background: transparent !important;}
-[data-testid="stToolbarActions"] {display: none !important;}
+    header[data-testid="stHeader"] {background: transparent !important;}
+    [data-testid="stActionButtonIcon"], [data-testid="stBaseButton-headerNoPadding"] a {display: none !important;}
+
     .block-container {
-        padding-top: 1.5rem !important;
+        padding-top: 2.2rem !important;
         padding-bottom: 3rem !important;
         max-width: 1100px !important;
     }
@@ -145,7 +147,6 @@ def generate_multisheet_excel(issues, meta):
     wb = Workbook()
     categories = ["Pagination", "TOC", "Alt Text", "Functionality", "NVDA Accessibility"]
 
-    # Styles
     header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True, size=11)
     err_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
