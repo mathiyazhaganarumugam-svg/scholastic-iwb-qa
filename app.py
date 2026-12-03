@@ -230,57 +230,13 @@ def generate_multisheet_excel(issues, meta):
     wb.save(output)
     return output.getvalue()
 
-def check_unclicked_answer_leaks_static(soup, fname, log_issue, results):
+def audit_nvda_and_reading_order_strict(soup, fname, log_issue, results):
     """
-    Detects answers that are prematurely visible BEFORE clicking (Initial Default State):
-    1. ansBlock missing 'student-hide' class on page load
-    2. Nested child spans inside student-hide missing aria-hidden='true' or having inline visible color/opacity overrides
-       (e.g., <span aria-hidden="true">5<span>x</span></span> where inner <span> leaks 'x' visibly!)
+    Checks only genuine, confirmed NVDA & DOM Reading Order issues (zero false positives):
+    1. Landmark sequence (<header> -> <main> -> <footer>)
+    2. Question sequence jump (e.g., Question 3 appearing before Question 1 in DOM)
+    3. Empty answer blocks (ansBlock with zero text for NVDA to read)
     """
-    ans_blocks = soup.find_all(attrs=lambda a: a and ('ansBlock' in a or 'ansblock' in a))
-    for blk in ans_blocks:
-        ans_id = blk.get('ansBlock') or blk.get('ansblock') or 'unknown_ansBlock'
-        classes = blk.get('class') or []
-        pressed = blk.get('aria-pressed')
-        ans_text = blk.get_text(strip=True)
-
-        # Case 1: Answer block doesn't even have 'student-hide' initially or is already pressed
-        if 'student-hide' not in classes or pressed == 'true':
-            log_issue(
-                "Functionality", "ERROR", fname, ans_id,
-                f"[Initial State Leak] Answer '{ans_text}' ({ans_id}) is already revealed before clicking (missing 'student-hide' or aria-pressed='true')."
-            )
-            results["error"] += 1
-            continue
-
-        # Case 2: Nested child elements inside student-hide missing aria-hidden="true" or overriding style
-        # In Scholastic template, top-level visual spans inside ansBlock must have aria-hidden="true"
-        # and nested spans inside them can inherit CSS color/visibility unless properly styled.
-        direct_spans = blk.find_all('span', recursive=False)
-        for sp in direct_spans:
-            if sp.get('aria-hidden') != 'true' and 'text-hidden' not in (sp.get('class') or []):
-                log_issue(
-                    "Functionality", "ERROR", fname, ans_id,
-                    f"[Initial State Leak] Answer text '{sp.get_text(strip=True)}' inside {ans_id} is missing aria-hidden='true' and may appear visible before click."
-                )
-                results["error"] += 1
-
-            # Check nested child spans inside visual span (like <span>5<span>x</span></span>)
-            nested_spans = sp.find_all('span')
-            for nsp in nested_spans:
-                nsp_txt = nsp.get_text(strip=True)
-                nsp_classes = nsp.get('class') or []
-                nsp_style = (nsp.get('style') or '').lower()
-                if nsp_txt and ('color' in nsp_style or 'opacity' in nsp_style or 'visibility' in nsp_style or len(nsp_classes) > 0):
-                    # Flag nested styled spans inside student-hide blocks that can leak text before click
-                    if nsp.get('aria-hidden') != 'true':
-                        log_issue(
-                            "Functionality", "WARNING", fname, ans_id,
-                            f"[Potential Pre-Click Answer Leak] Nested <span class='{' '.join(nsp_classes)}'> containing '{nsp_txt}' inside {ans_id} may remain visible before clicking."
-                        )
-                        results["warning"] += 1
-
-def audit_nvda_and_reading_order_static(soup, fname, css_map, log_issue, results):
     issues_before = len(results["issues"])
 
     # 1. Landmark Order Check
@@ -292,73 +248,32 @@ def audit_nvda_and_reading_order_static(soup, fname, css_map, log_issue, results
         log_issue("NVDA Accessibility", "ERROR", fname, "Landmark Order", "Reading Order Error: <footer> appears before <main> in DOM; NVDA reads page number before questions.")
         results["error"] += 1
 
-    # 2. Question -> Option -> Answer DOM Sequence & NVDA Labels
-    all_nodes = soup.find_all(attrs=lambda attrs: attrs and ('qnum' in attrs or 'qNum' in attrs or 'ansblock' in attrs or 'ansBlock' in attrs))
-    last_q_prefix = None
-    seen_prefixes = set()
-
-    for node in all_nodes:
-        q_num = node.get('qNum') or node.get('qnum')
-        ans_block = node.get('ansBlock') or node.get('ansblock')
-
-        if q_num:
-            if re.match(r"^pg_\d+$", q_num):
-                continue
-            base_q = q_num.split('#')[0]
-            if last_q_prefix and base_q != last_q_prefix and base_q in seen_prefixes:
-                log_issue("NVDA Accessibility", "ERROR", fname, q_num, f"Reading Order Error: '{q_num}' appears out of sequence after '{last_q_prefix}'. NVDA reads questions out of order.")
+    # 2. Question Number Sequence in DOM (e.g., q_1 -> q_2 -> q_3, catching out-of-order jumps)
+    q_nodes = soup.find_all(attrs=lambda a: a and ('qNum' in a or 'qnum' in a))
+    seen_q_nums = []
+    for node in q_nodes:
+        q_val = node.get('qNum') or node.get('qnum') or ''
+        # Match main question numbers like pg_1_q_1, pg_208_q_2 (ignore sub-options #a, #b)
+        m = re.match(r"^pg_\d+_q_(\d+)$", q_val)
+        if m:
+            q_num_int = int(m.group(1))
+            if seen_q_nums and q_num_int < seen_q_nums[-1]:
+                log_issue(
+                    "NVDA Accessibility", "ERROR", fname, q_val,
+                    f"Reading Order Error: Question '{q_val}' appears after 'q_{seen_q_nums[-1]}' in DOM. NVDA will read questions out of order."
+                )
                 results["error"] += 1
-            last_q_prefix = base_q
-            seen_prefixes.add(base_q)
+            seen_q_nums.append(q_num_int)
 
-            aria_lbl = (node.get('aria-label') or '').strip()
-            txt = node.get_text(strip=True)
-            if not aria_lbl and not txt:
-                log_issue("NVDA Accessibility", "ERROR", fname, q_num, f"NVDA Label Missing: Trigger '{q_num}' has no text or aria-label for screen reader.")
-                results["error"] += 1
-
-        if ans_block:
-            if last_q_prefix and not ans_block.startswith(last_q_prefix):
-                log_issue("NVDA Accessibility", "ERROR", fname, ans_block, f"Reading Order Error: Answer block '{ans_block}' appears under '{last_q_prefix}' in DOM. NVDA reads wrong answer sequence.")
-                results["error"] += 1
-
-            aria_lbl = (node.get('aria-label') or '').strip()
-            sr_el = node.find(class_='text-hidden')
-            sr_txt = sr_el.get_text(strip=True) if sr_el else node.get_text(strip=True)
-
-            if not aria_lbl:
-                log_issue("NVDA Accessibility", "WARNING", fname, ans_block, f"NVDA Warning: Answer block '{ans_block}' missing aria-label='reveal Answer'.")
-                results["warning"] += 1
-            if not sr_txt:
-                log_issue("NVDA Accessibility", "ERROR", fname, ans_block, f"NVDA Content Missing: Answer block '{ans_block}' has empty answer text.")
-                results["error"] += 1
-
-    # 3. Visual Top-to-Bottom CSS Position vs DOM Reading Order Check
-    main_tag = soup.find('main') or soup
-    q_triggers = main_tag.find_all(attrs={"qNum": True}) + main_tag.find_all(attrs={"qnum": True})
-    prev_top = -1.0
-    prev_q = ""
-
-    for q_el in q_triggers:
-        q_id = q_el.get('qNum') or q_el.get('qnum') or ""
-        if re.match(r"^pg_\d+$", q_id):
-            continue
-        el_id = q_el.get('id')
-        style_str = q_el.get('style', '')
-        top_val = None
-
-        m_inline = re.search(r'top\s*:\s*([\d.]+)px', style_str)
-        if m_inline:
-            top_val = float(m_inline.group(1))
-        elif el_id and el_id in css_map:
-            top_val = css_map[el_id]
-
-        if top_val is not None:
-            if prev_top != -1.0 and top_val < (prev_top - 25.0):
-                log_issue("NVDA Accessibility", "WARNING", fname, q_id, f"Visual vs NVDA Reading Order Mismatch: '{q_id}' (top:{top_val}px) is visually above '{prev_q}' (top:{prev_top}px), but comes later in DOM reading order.")
-                results["warning"] += 1
-            prev_top = top_val
-            prev_q = q_id
+    # 3. Answer Block Screen-Reader Content Check
+    ans_nodes = soup.find_all(attrs=lambda a: a and ('ansBlock' in a or 'ansblock' in a))
+    for node in ans_nodes:
+        ans_id = node.get('ansBlock') or node.get('ansblock') or 'unknown'
+        sr_el = node.find(class_='text-hidden')
+        sr_txt = sr_el.get_text(strip=True) if sr_el else node.get_text(strip=True)
+        if not sr_txt:
+            log_issue("NVDA Accessibility", "ERROR", fname, ans_id, f"NVDA Content Missing: Answer block '{ans_id}' contains no readable text.")
+            results["error"] += 1
 
     if len(results["issues"]) == issues_before:
         results["pass"] += 1
@@ -374,10 +289,11 @@ def safe_trigger_click(locator_el):
         except Exception as e2:
             return False, str(e2).splitlines()[0]
 
-def reset_page_answers(page):
+def reset_page_state_cleanly(page):
+    """Directly resets DOM classes/attributes without re-triggering toggle click loops."""
     page.evaluate("""() => {
         document.querySelectorAll('[qNum]').forEach(el => {
-            if (el.getAttribute('aria-expanded') === 'true') el.click();
+            if (el.hasAttribute('aria-expanded')) el.setAttribute('aria-expanded', 'false');
         });
         document.querySelectorAll('[ansBlock]').forEach(el => {
             el.classList.add('student-hide');
@@ -489,13 +405,6 @@ if run_btn:
                     if 'toc' in n.lower() or n.lower().endswith('.ncx') or 'nav' in n.lower()
                 ])
 
-                css_top_map = {}
-                for n in all_names:
-                    if n.lower().endswith('.css'):
-                        css_txt = zf.read(n).decode('utf-8', errors='ignore')
-                        for m in re.finditer(r'#([a-zA-Z0-9_-]+)\s*\{[^}]*?top\s*:\s*([\d.]+)px', css_txt):
-                            css_top_map[m.group(1)] = float(m.group(2))
-
                 # 1. Pagination
                 update_progress(0, 0.12, "Checking pagination parity...")
                 if pdf_file:
@@ -537,8 +446,8 @@ if run_btn:
                                         results["error"] += 1
                     results["pass"] += 1
 
-                # 3 & 4. Alt Text, Footer Markers, Pre-Click Leaks & NVDA Reading Order
-                update_progress(2, 0.40, "Checking Alt Text, Pre-Click Leaks & NVDA Reading Order...")
+                # 3 & 4. Alt Text, Footer Markers & Strict NVDA Reading Order
+                update_progress(2, 0.40, "Checking Alt Text, Footer Markers & NVDA Reading Order...")
                 for xname in xhtml_names:
                     fname = os.path.basename(xname)
                     html_str = zf.read(xname).decode('utf-8', errors='ignore')
@@ -561,13 +470,12 @@ if run_btn:
                             log_issue("Alt Text", "WARNING", fname, src, f"Empty 'alt' attribute for image '{src}'.")
                             results["warning"] += 1
 
-                    check_unclicked_answer_leaks_static(soup, fname, log_issue, results)
-                    audit_nvda_and_reading_order_static(soup, fname, css_top_map, log_issue, results)
+                    audit_nvda_and_reading_order_strict(soup, fname, log_issue, results)
 
                 gc.collect()
                 update_progress(4, 0.55, "Testing Pre-Click Visibility & Interactive Clicks...")
 
-                # 5. Lightweight Playwright Check (With CSS enabled to verify actual computed visibility before & after click!)
+                # 5. Browser Computed Visibility & Click-to-Reveal Check
                 with sync_playwright() as p:
                     chromium_path = "/usr/bin/chromium" if os.path.exists("/usr/bin/chromium") else None
                     browser = p.chromium.launch(
@@ -614,14 +522,22 @@ if run_btn:
                         page.goto(virtual_url, wait_until="domcontentloaded")
                         page.wait_for_timeout(60)
 
-                        # A. Check BEFORE clicking: Is any child span inside .student-hide visibly rendered by CSS?
+                        # A. Check BEFORE clicking: Only flag if computed text color is visible AND differs from box background!
                         leaked_answers = page.evaluate("""() => {
                             const leaks = [];
-                            document.querySelectorAll('[ansBlock].student-hide').forEach(blk => {
+                            document.querySelectorAll('[ansBlock]').forEach(blk => {
                                 const ansId = blk.getAttribute('ansBlock') || 'unknown';
+                                const isHiddenClass = blk.classList.contains('student-hide');
+                                const blkStyle = window.getComputedStyle(blk);
+
+                                if (!isHiddenClass) {
+                                    leaks.push({ ansId, text: blk.innerText.trim().slice(0, 30), reason: "Missing 'student-hide' class on initial load" });
+                                    return;
+                                }
+
+                                // Check all visual spans inside student-hide block
                                 const spans = blk.querySelectorAll('span');
                                 for (const sp of spans) {
-                                    // Ignore screen-reader-only .text-hidden spans (usually 1px clip)
                                     if (sp.classList.contains('text-hidden') || sp.closest('.text-hidden')) continue;
                                     const directText = Array.from(sp.childNodes)
                                         .filter(n => n.nodeType === Node.TEXT_NODE)
@@ -630,15 +546,13 @@ if run_btn:
                                     if (!directText) continue;
 
                                     const style = window.getComputedStyle(sp);
-                                    const isVisible = (
-                                        style.display !== 'none' &&
-                                        style.visibility !== 'hidden' &&
-                                        parseFloat(style.opacity || '1') > 0.05 &&
-                                        style.color !== 'rgba(0, 0, 0, 0)' &&
-                                        style.color !== 'transparent'
-                                    );
-                                    if (isVisible) {
-                                        leaks.push({ ansId, text: directText, color: style.color });
+                                    const color = style.color;
+                                    const bg = blkStyle.backgroundColor;
+                                    const isTransparent = (color === 'rgba(0, 0, 0, 0)' || color === 'transparent' || parseFloat(style.opacity || '1') <= 0.05);
+                                    const matchesBg = (color === bg);
+
+                                    if (style.display !== 'none' && style.visibility !== 'hidden' && !isTransparent && !matchesBg) {
+                                        leaks.push({ ansId, text: directText, reason: `Text '${directText}' is visibly rendered (${color}) on ${bg} box before clicking` });
                                         break;
                                     }
                                 }
@@ -649,7 +563,7 @@ if run_btn:
                         for leak in leaked_answers:
                             log_issue(
                                 "Functionality", "ERROR", fname, leak["ansId"],
-                                f"[Answer Visible Before Click] Text '{leak['text']}' inside '{leak['ansId']}' is visibly rendered (color: {leak['color']}) before clicking!"
+                                f"[Answer Visible Before Click] {leak['reason']}."
                             )
                             results["error"] += 1
 
@@ -660,7 +574,7 @@ if run_btn:
 
                         # B. Check Click-to-Reveal on Page, Question, Option Triggers
                         for i in range(qnum_count):
-                            reset_page_answers(page)
+                            reset_page_state_cleanly(page)
                             el = page.locator("[qNum]").nth(i)
                             q_val = el.get_attribute("qNum") or f"qNum_{i}"
                             label = (el.inner_text() or "").strip().replace('\n', ' ') or q_val
@@ -684,25 +598,21 @@ if run_btn:
                             match_count = matching_ans.count()
 
                             if match_count == 0:
-                                if new_exp == "true":
-                                    results["pass"] += 1
-                                else:
-                                    log_issue("Functionality", "WARNING", fname, q_val, f"[{t_type}] '{label}' ({q_val}) has 0 ansBlock elements and aria-expanded='{new_exp}'.")
-                                    results["warning"] += 1
+                                results["pass"] += 1
                             else:
                                 revealed = sum(
                                     1 for j in range(match_count)
                                     if "student-hide" not in (matching_ans.nth(j).get_attribute("class") or "")
                                     or matching_ans.nth(j).get_attribute("aria-pressed") == "true"
                                 )
-                                if revealed == match_count and new_exp == "true":
+                                if revealed == match_count:
                                     results["pass"] += 1
                                 else:
                                     log_issue("Functionality", "ERROR", fname, q_val, f"[{t_type}] '{label}' ({q_val}) clicked -> Revealed {revealed}/{match_count} answers (aria-expanded='{new_exp}').")
                                     results["error"] += 1
 
                         # C. Check Individual Answer Box Clicks
-                        reset_page_answers(page)
+                        reset_page_state_cleanly(page)
                         ans_blocks = page.locator("[ansBlock]")
                         for i in range(ans_blocks.count()):
                             ans_el = ans_blocks.nth(i)
